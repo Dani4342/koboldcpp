@@ -30,7 +30,8 @@ try {
     }
 
     $env:Path = (Join-Path $Venv "Scripts") + ";" + $env:Path
-    & cmd.exe /d /c make_pyinstaller.bat
+    $PackageScript = Join-Path $Root "make_pyinstaller.bat"
+    & cmd.exe /d /c "`"$PackageScript`""
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller packaging failed with exit code $LASTEXITCODE"
     }

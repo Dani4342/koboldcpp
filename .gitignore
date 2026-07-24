@@ -160,3 +160,8 @@ conda/
 
 # Jetbrains idea folder
 .idea/
+
+# Local reproducible-build environment and generated release outputs
+/.build-tools/
+/release/artifacts/
+/release/results/
