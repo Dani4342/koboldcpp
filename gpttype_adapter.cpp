@@ -134,6 +134,8 @@ static common_speculative * draft_spec = nullptr; // llama.cpp speculative state
 static bool draft_is_mtp = false;
 static bool mtp_uses_spec_checkpoint = false;
 static common_prompt_checkpoint mtp_spec_ckpt;
+static common_context_seq_rm_type mtp_target_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+static common_context_seq_rm_type mtp_draft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 static llama_context * guidance_ctx = nullptr; //for classifier free guidance, will be null if unused
 
 static mtmd_context * mtmd_ctx = nullptr; //for multimodal media
@@ -865,7 +867,8 @@ static bool speculative_state_setup(llama_context * main_ctx, const llama_contex
 
     try
     {
-        draft_spec = common_speculative_init(spec_params, 1);
+        const uint32_t spec_n_seq = std::max<uint32_t>(1, llama_n_seq_max(main_ctx));
+        draft_spec = common_speculative_init(spec_params, spec_n_seq);
     }
     catch(const std::exception & e)
     {
@@ -3006,6 +3009,8 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
     draft_is_mtp = false;
     mtp_uses_spec_checkpoint = false;
     mtp_spec_ckpt.clear();
+    mtp_target_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    mtp_draft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     guidance_ctx = nullptr;
     if(mtmd_ctx)
     {
@@ -3686,7 +3691,9 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         }
         if(draft_is_mtp && draft_spec)
         {
-            mtp_uses_spec_checkpoint = common_context_can_seq_rm(llama_ctx_v4) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            mtp_target_seq_rm_type = common_context_can_seq_rm(llama_ctx_v4);
+            mtp_draft_seq_rm_type = draft_ctx ? common_context_can_seq_rm(draft_ctx) : COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+            mtp_uses_spec_checkpoint = mtp_target_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
             if(mtp_uses_spec_checkpoint)
             {
                 printf("\nMTP speculative decoding will use checkpoints for draft mismatch recovery.\n");
@@ -4257,6 +4264,18 @@ struct BatchGenerateRequest
     llama_token pending_token = 0;
     int i_batch = -1;
     llama_sampler * sampler = nullptr;
+    llama_sampler * sampler_checkpoint = nullptr;
+    llama_tokens spec_draft;
+    llama_tokens spec_prompt;
+    std::vector<int32_t> spec_i_batch;
+    common_prompt_checkpoint spec_ckpt;
+    int verify_n_past = 0;
+    bool spec_started = false;
+    bool spec_replaying = false;
+    bool decoded_pending = false;
+    int drafted_token_count = 0;
+    int accepted_draft_token_count = 0;
+    int rejected_draft_token_count = 0;
     std::vector<std::string> generated_pieces;
     std::string output;
     int prompt_token_count = 0;
@@ -4272,6 +4291,11 @@ struct BatchGenerateRequest
         {
             llama_sampler_free(sampler);
             sampler = nullptr;
+        }
+        if(sampler_checkpoint)
+        {
+            llama_sampler_free(sampler_checkpoint);
+            sampler_checkpoint = nullptr;
         }
     }
 };
@@ -4366,64 +4390,82 @@ public:
     }
 };
 
-static bool batch_inputs_eligible(const generation_inputs & inputs)
+static bool batch_mtp_enabled()
 {
-    if(continuous_batching_slots <= 1 || file_format != FileFormat::GGUF_GENERIC || !llama_ctx_v4 || !kcpp_data)
+    return draft_ctx && draft_spec && draft_is_mtp;
+}
+
+static const char * batch_inputs_rejection(const generation_inputs & inputs)
+{
+    if(continuous_batching_slots <= 1)
     {
-        return false;
+        return "worker_count";
     }
-    if(draft_ctx || guidance_ctx || inputs.images_len>0 || inputs.audio_len>0)
+    if(file_format != FileFormat::GGUF_GENERIC || !llama_ctx_v4 || !kcpp_data)
     {
-        return false;
+        return "backend";
+    }
+    if(draft_ctx && !batch_mtp_enabled())
+    {
+        return "external_draft_model";
+    }
+    if(guidance_ctx)
+    {
+        return "guidance";
     }
     if(kcpp_data->use_smartcontext || kcpp_data->use_contextshift || kcpp_data->smartcache)
     {
-        return false;
+        return kcpp_data->smartcache ? "smartcache" : (kcpp_data->use_contextshift ? "context_shift" : "smart_context");
     }
     if(inputs.negative_prompt && std::string(inputs.negative_prompt).size() > 0)
     {
-        return false;
+        return "negative_prompt";
     }
     if(inputs.images_len > 0 || inputs.audio_len > 0 || inputs.guidance_scale != 1.0f)
     {
-        return false;
+        return "media_or_guidance";
     }
     if(inputs.grammar && std::string(inputs.grammar).size() > 0)
     {
-        return false;
+        return "grammar";
     }
     if(inputs.banned_tokens_len > 0 || inputs.dry_multiplier > 0.0f)
     {
-        return false;
+        return "bans_or_dry";
     }
     if(inputs.mirostat != 0 || inputs.xtc_probability > 0.0f || inputs.nsigma > 0.0f || inputs.smoothing_factor > 0.0f || inputs.adaptive_target > 0.0f)
     {
-        return false;
+        return "sampler_set_1";
     }
     if(inputs.top_a > 0.0f || inputs.tfs != 1.0f || inputs.dynatemp_range > 0.0f)
     {
-        return false;
+        return "sampler_set_2";
     }
     static const int default_sampler_order[] = {6, 0, 1, 3, 4, 2, 5};
     if(inputs.sampler_len > 0)
     {
         if(inputs.sampler_len != 7)
         {
-            return false;
+            return "sampler_order";
         }
         for(int i = 0; i < 7; ++i)
         {
             if((int) inputs.sampler_order[i] != default_sampler_order[i])
             {
-                return false;
+                return "sampler_order";
             }
         }
     }
     if(inputs.reasoning_budget >= 0 || inputs.tool_call_fix)
     {
-        return false;
+        return "reasoning_or_tools";
     }
-    return true;
+    return nullptr;
+}
+
+static bool batch_inputs_eligible(const generation_inputs & inputs)
+{
+    return batch_inputs_rejection(inputs) == nullptr;
 }
 
 struct BatchRepPenSampler
@@ -4592,6 +4634,80 @@ static llama_sampler * batch_build_sampler(const BatchGenerateRequest & req)
     return chain;
 }
 
+static int batch_active_worker_count_locked()
+{
+    int active = 0;
+    for(const auto & req : batch_requests)
+    {
+        if(req && req->slot >= 0 && batch_is_live_state(req->state))
+        {
+            active++;
+        }
+    }
+    return active;
+}
+
+static void batch_clear_slot_sequences_locked(BatchGenerateRequest & req)
+{
+    if(req.slot < 0)
+    {
+        return;
+    }
+    if(llama_ctx_v4)
+    {
+        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, -1, -1);
+    }
+    if(draft_ctx)
+    {
+        llama_memory_seq_rm(llama_get_memory(draft_ctx), req.slot, -1, -1);
+    }
+    if(draft_spec && req.slot < (int) llama_n_seq_max(llama_ctx_v4))
+    {
+        common_speculative_get_draft_params(draft_spec, req.slot).drafting = false;
+    }
+    req.spec_draft.clear();
+    req.spec_prompt.clear();
+    req.spec_i_batch.clear();
+    req.spec_ckpt.clear();
+    req.spec_started = false;
+    req.spec_replaying = false;
+    req.decoded_pending = false;
+    if(req.sampler_checkpoint)
+    {
+        llama_sampler_free(req.sampler_checkpoint);
+        req.sampler_checkpoint = nullptr;
+    }
+}
+
+static std::vector<llama_token> batch_sample_and_accept_n(
+    llama_sampler * sampler,
+    llama_context * ctx,
+    const std::vector<int32_t> & indexes,
+    const llama_tokens & draft)
+{
+    GGML_ASSERT(indexes.size() == draft.size() + 1);
+    std::vector<llama_token> accepted;
+    accepted.reserve(indexes.size());
+    size_t i = 0;
+    for(; i < draft.size(); ++i)
+    {
+        llama_token id = llama_sampler_sample(sampler, ctx, indexes[i]);
+        llama_sampler_accept(sampler, id);
+        accepted.push_back(id);
+        if(id != draft[i])
+        {
+            break;
+        }
+    }
+    if(i == draft.size())
+    {
+        llama_token id = llama_sampler_sample(sampler, ctx, indexes[i]);
+        llama_sampler_accept(sampler, id);
+        accepted.push_back(id);
+    }
+    return accepted;
+}
+
 static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason reason)
 {
     auto finish_time = std::chrono::steady_clock::now();
@@ -4604,13 +4720,19 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
     req.result.completion_tokens = req.completion_token_count;
     req.result.text = req.output.c_str();
     req.state = reason == stop_reason::ERROR_ENCOUNTERED ? BatchState::FAILED : (reason == stop_reason::INVALID ? BatchState::ABORTED : BatchState::FINISHED);
-    if(req.slot >= 0 && llama_ctx_v4)
-    {
-        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, -1, -1);
-    }
+    const int released_slot = req.slot;
+    batch_clear_slot_sequences_locked(req);
     req.slot = -1;
-    printf("\n[%s] BatchRequest:%d, Prompt:%d, Generated:%d/%d in %.2fs (%.2fT/s), Stop:%d",
-        get_timestamp_str().c_str(), req.id, req.prompt_token_count, req.completion_token_count, req.max_length, total_time, generated_tps, (int) reason);
+    printf("\n[%s] BatchRequest:%d, Prompt:%d, Generated:%d/%d in %.2fs (%.2fT/s), Stop:%d, Draft:%d/%d",
+        get_timestamp_str().c_str(), req.id, req.prompt_token_count, req.completion_token_count, req.max_length,
+        total_time, generated_tps, (int) reason, req.accepted_draft_token_count, req.drafted_token_count);
+    if(debugmode==1 && !is_quiet)
+    {
+        printf(R"(
+[KCPP_BATCH] {"event":"slot_release","request_id":%d,"slot":%d,"active_workers":%d,"drafted":%d,"accepted":%d,"rejected":%d})",
+            req.id, released_slot, batch_active_worker_count_locked(), req.drafted_token_count,
+            req.accepted_draft_token_count, req.rejected_draft_token_count);
+    }
     fflush(stdout);
     batch_cv.notify_all();
 }
@@ -4625,6 +4747,34 @@ static bool batch_output_hit_stop(const BatchGenerateRequest & req)
         }
     }
     return false;
+}
+
+static bool batch_emit_token_locked(
+    BatchGenerateRequest & req,
+    llama_token token,
+    const std::vector<llama_token> & eog_tokens)
+{
+    req.completion_token_count++;
+    const bool is_eog = std::find(eog_tokens.begin(), eog_tokens.end(), token) != eog_tokens.end();
+    if(is_eog && !req.bypass_eos_token)
+    {
+        batch_finish_request_locked(req, stop_reason::EOS_TOKEN_HIT);
+        return false;
+    }
+    std::string piece = FileFormatTokenizeID(token, file_format, req.render_special);
+    req.generated_pieces.push_back(piece);
+    req.output += piece;
+    if(batch_output_hit_stop(req))
+    {
+        batch_finish_request_locked(req, stop_reason::CUSTOM_STOPPER);
+        return false;
+    }
+    if(req.max_length > 0 && req.completion_token_count >= req.max_length)
+    {
+        batch_finish_request_locked(req, stop_reason::OUT_OF_TOKENS);
+        return false;
+    }
+    return true;
 }
 
 static bool batch_claim_waiting_locked()
@@ -4699,20 +4849,133 @@ static bool batch_claim_waiting_locked()
         req->n_past = 0;
         req->has_pending = false;
         req->i_batch = -1;
+        req->spec_prompt = req->prompt_tokens;
+        req->spec_draft.clear();
+        req->spec_i_batch.clear();
+        req->spec_ckpt.clear();
+        req->spec_started = false;
+        req->spec_replaying = false;
+        req->decoded_pending = false;
+        req->drafted_token_count = 0;
+        req->accepted_draft_token_count = 0;
+        req->rejected_draft_token_count = 0;
         req->start_time = std::chrono::steady_clock::now();
         llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), slot, -1, -1);
+        if(draft_ctx)
+        {
+            llama_memory_seq_rm(llama_get_memory(draft_ctx), slot, -1, -1);
+        }
+        if(debugmode==1 && !is_quiet)
+        {
+            printf(R"(
+[KCPP_BATCH] {"event":"slot_allocate","request_id":%d,"slot":%d,"active_workers":%d,"mtp":%s})",
+                req->id, slot, batch_active_worker_count_locked(), batch_mtp_enabled() ? "true" : "false");
+        }
         claimed = true;
     }
     return claimed;
+}
+
+static void batch_prepare_mtp_drafts_locked()
+{
+    if(!batch_mtp_enabled())
+    {
+        return;
+    }
+
+    std::vector<BatchGenerateRequest *> drafting;
+    for(auto & req_ptr : batch_requests)
+    {
+        if(!req_ptr || req_ptr->state != BatchState::GENERATING || req_ptr->slot < 0 ||
+           !req_ptr->has_pending || req_ptr->abort_requested)
+        {
+            continue;
+        }
+        BatchGenerateRequest & req = *req_ptr;
+        common_speculative_get_draft_params(draft_spec, req.slot).drafting = false;
+        if(!req.spec_draft.empty())
+        {
+            continue;
+        }
+
+        const int remaining = req.max_length > 0
+            ? std::max(0, req.max_length - req.completion_token_count)
+            : speculative_chunk_amt + 1;
+        const int n_draft_max = std::min(speculative_chunk_amt, std::max(0, remaining - 1));
+        if(n_draft_max <= 0)
+        {
+            continue;
+        }
+
+        req.spec_ckpt.clear();
+        req.spec_ckpt.update_pos(
+            req.spec_prompt.size(),
+            llama_memory_seq_pos_min(llama_get_memory(llama_ctx_v4), req.slot),
+            llama_memory_seq_pos_max(llama_get_memory(llama_ctx_v4), req.slot));
+        if(mtp_draft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL)
+        {
+            req.spec_ckpt.update_dft(draft_ctx, req.slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+
+        auto & params = common_speculative_get_draft_params(draft_spec, req.slot);
+        params.drafting = true;
+        params.n_max = n_draft_max;
+        params.n_past = req.n_past;
+        params.id_last = req.pending_token;
+        params.prompt = &req.spec_prompt;
+        params.result = &req.spec_draft;
+        drafting.push_back(&req);
+    }
+
+    if(drafting.empty())
+    {
+        return;
+    }
+
+    common_speculative_draft(draft_spec);
+    for(BatchGenerateRequest * req : drafting)
+    {
+        req->drafted_token_count += req->spec_draft.size();
+
+        if(mtp_draft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL)
+        {
+            req->spec_ckpt.load_dft(draft_ctx, req->slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        if(mtp_draft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO)
+        {
+            common_context_seq_rm(draft_ctx, req->slot, req->spec_ckpt.pos_max + 1, -1);
+        }
+
+        if(req->spec_draft.empty())
+        {
+            continue;
+        }
+        const bool checkpoint_target =
+            mtp_target_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+            (mtp_target_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+             req->spec_draft.size() > (size_t) llama_n_rs_seq(llama_ctx_v4));
+        const bool checkpoint_draft =
+            mtp_draft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+            req->spec_draft.size() > (size_t) llama_n_rs_seq(draft_ctx);
+        if(checkpoint_target)
+        {
+            req->spec_ckpt.update_tgt(llama_ctx_v4, req->slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        if(checkpoint_draft)
+        {
+            req->spec_ckpt.update_dft(draft_ctx, req->slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+    }
 }
 
 static void batch_worker_loop()
 {
     const int batch_cap = std::max(1, kcpp_data ? kcpp_data->n_batch : 512);
     llama_batch batch = llama_batch_init(batch_cap, 0, 1);
+    uint64_t decode_iteration = 0;
     while(true)
     {
-        std::vector<int> decode_ids;
+        std::vector<int> affected_ids;
         {
             std::unique_lock<std::mutex> lock(batch_mutex);
             batch_cv.wait_for(lock, std::chrono::milliseconds(5), [](){
@@ -4727,65 +4990,145 @@ static void batch_worker_loop()
                 continue;
             }
             batch_claim_waiting_locked();
+            batch_prepare_mtp_drafts_locked();
             common_batch_clear(batch);
+
             for(auto & req_ptr : batch_requests)
             {
-                if(!req_ptr || !batch_is_live_state(req_ptr->state) || req_ptr->slot < 0 || batch.n_tokens >= batch_cap)
+                if(!req_ptr || !batch_is_live_state(req_ptr->state) || req_ptr->slot < 0)
                 {
                     continue;
                 }
                 BatchGenerateRequest & req = *req_ptr;
                 req.i_batch = -1;
+                req.spec_i_batch.clear();
+                req.decoded_pending = false;
                 if(req.abort_requested)
                 {
                     batch_finish_request_locked(req, stop_reason::INVALID);
                     continue;
                 }
-                if(req.state == BatchState::PREFILL)
+                if(req.state != BatchState::GENERATING || !req.has_pending)
                 {
-                    while(req.prompt_pos < (int) req.prompt_tokens.size() && batch.n_tokens < batch_cap)
-                    {
-                        bool is_last = req.prompt_pos == (int) req.prompt_tokens.size() - 1;
-                        if(is_last)
-                        {
-                            req.i_batch = batch.n_tokens;
-                        }
-                        common_batch_add(batch, req.prompt_tokens[req.prompt_pos], req.n_past, { req.slot }, is_last);
-                        req.prompt_pos++;
-                        req.n_past++;
-                    }
-                    if(req.prompt_pos == (int) req.prompt_tokens.size())
-                    {
-                        req.state = BatchState::GENERATING;
-                    }
+                    continue;
                 }
-                else if(req.state == BatchState::GENERATING && req.has_pending)
+
+                const int group_size = req.spec_draft.empty() ? 1 : (int) req.spec_draft.size() + 1;
+                if(batch.n_tokens + group_size > batch_cap)
+                {
+                    continue;
+                }
+                if(!req.spec_draft.empty())
+                {
+                    req.verify_n_past = req.n_past;
+                    req.spec_i_batch.reserve(group_size);
+                    req.spec_i_batch.push_back(batch.n_tokens);
+                    common_batch_add(batch, req.pending_token, req.n_past, { req.slot }, true);
+                    int pos = req.n_past + 1;
+                    for(llama_token token : req.spec_draft)
+                    {
+                        req.spec_i_batch.push_back(batch.n_tokens);
+                        common_batch_add(batch, token, pos++, { req.slot }, true);
+                    }
+                    req.i_batch = req.spec_i_batch.front();
+                }
+                else
                 {
                     req.i_batch = batch.n_tokens;
                     common_batch_add(batch, req.pending_token, req.n_past, { req.slot }, true);
                     req.n_past++;
-                    req.has_pending = false;
+                }
+                req.decoded_pending = true;
+                req.has_pending = false;
+                affected_ids.push_back(req.id);
+            }
+
+            int prefill_count = 0;
+            for(const auto & req_ptr : batch_requests)
+            {
+                if(req_ptr && req_ptr->state == BatchState::PREFILL && req_ptr->slot >= 0 && !req_ptr->abort_requested)
+                {
+                    prefill_count++;
+                }
+            }
+            int prefill_seen = 0;
+            for(auto & req_ptr : batch_requests)
+            {
+                if(!req_ptr || req_ptr->state != BatchState::PREFILL || req_ptr->slot < 0)
+                {
+                    continue;
+                }
+                BatchGenerateRequest & req = *req_ptr;
+                if(req.abort_requested)
+                {
+                    batch_finish_request_locked(req, stop_reason::INVALID);
+                    continue;
+                }
+                if(batch.n_tokens >= batch_cap)
+                {
+                    continue;
+                }
+                const int remaining_prefills = std::max(1, prefill_count - prefill_seen++);
+                const int budget = std::max(1, (batch_cap - batch.n_tokens) / remaining_prefills);
+                int added = 0;
+                while(req.prompt_pos < (int) req.prompt_tokens.size() &&
+                      batch.n_tokens < batch_cap && added < budget)
+                {
+                    const bool is_last = req.prompt_pos == (int) req.prompt_tokens.size() - 1;
+                    if(is_last)
+                    {
+                        req.i_batch = batch.n_tokens;
+                    }
+                    common_batch_add(batch, req.prompt_tokens[req.prompt_pos], req.n_past, { req.slot }, is_last);
+                    req.prompt_pos++;
+                    req.n_past++;
+                    added++;
+                }
+                if(added > 0)
+                {
+                    affected_ids.push_back(req.id);
+                }
+                if(req.prompt_pos == (int) req.prompt_tokens.size())
+                {
+                    req.state = BatchState::GENERATING;
                 }
             }
             if(batch.n_tokens == 0)
             {
                 continue;
             }
-            for(auto & req_ptr : batch_requests)
+
+            if(debugmode==1 && !is_quiet)
             {
-                if(req_ptr && req_ptr->i_batch >= 0)
+                printf(R"(
+[KCPP_BATCH] {"event":"batch_decode","iteration":%llu,"active_workers":%d,"tokens":%d,"slots":[)",
+                    (unsigned long long) ++decode_iteration, batch_active_worker_count_locked(), batch.n_tokens);
+                bool first = true;
+                for(int request_id : affected_ids)
                 {
-                    decode_ids.push_back(req_ptr->id);
+                    BatchGenerateRequest * req = batch_find_request_locked(request_id);
+                    if(!req)
+                    {
+                        continue;
+                    }
+                    printf("%s%d", first ? "" : ",", req->slot);
+                    first = false;
                 }
+                printf("]}");
+                fflush(stdout);
             }
         }
 
         int decode_status = llama_decode(llama_ctx_v4, batch);
+        if(decode_status == 0 && batch_mtp_enabled() && !common_speculative_process(draft_spec, batch))
+        {
+            decode_status = -1;
+        }
 
         std::lock_guard<std::mutex> lock(batch_mutex);
         if(decode_status != 0)
         {
-            for(int request_id : decode_ids)
+            for(int request_id : affected_ids)
             {
                 BatchGenerateRequest * req = batch_find_request_locked(request_id);
                 if(req && batch_is_live_state(req->state))
@@ -4796,39 +5139,125 @@ static void batch_worker_loop()
             continue;
         }
 
-        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(llama_ctx_v4));
         const std::vector<llama_token> eog_tokens = GetEogIDs(file_format,n_vocab);
-        for(int request_id : decode_ids)
+        for(int request_id : affected_ids)
         {
             BatchGenerateRequest * req = batch_find_request_locked(request_id);
             if(!req || req->state != BatchState::GENERATING || req->i_batch < 0)
             {
                 continue;
             }
+            if(req->abort_requested)
+            {
+                batch_finish_request_locked(*req, stop_reason::INVALID);
+                continue;
+            }
+
+            if(batch_mtp_enabled() && !req->spec_started)
+            {
+                common_speculative_begin(draft_spec, req->slot, req->spec_prompt);
+                req->spec_started = true;
+            }
+
+            if(batch_mtp_enabled() && !req->spec_draft.empty() && !req->spec_i_batch.empty())
+            {
+                const size_t n_draft = req->spec_draft.size();
+                if(req->sampler_checkpoint)
+                {
+                    llama_sampler_free(req->sampler_checkpoint);
+                }
+                req->sampler_checkpoint = llama_sampler_clone(req->sampler);
+                std::vector<llama_token> accepted = batch_sample_and_accept_n(
+                    req->sampler, llama_ctx_v4, req->spec_i_batch, req->spec_draft);
+                req->spec_i_batch.clear();
+                const uint32_t n_rollback = n_draft + 1 - accepted.size();
+
+                if(!req->spec_replaying)
+                {
+                    const int accepted_draft = accepted.size() - 1;
+                    req->accepted_draft_token_count += accepted_draft;
+                    req->rejected_draft_token_count += n_draft - accepted_draft;
+                }
+
+                const bool checkpoint_target =
+                    mtp_target_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (mtp_target_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                     n_rollback > (uint32_t) llama_n_rs_seq(llama_ctx_v4));
+                if(n_rollback > 0 && checkpoint_target)
+                {
+                    req->spec_draft = std::move(accepted);
+                    req->spec_ckpt.load_tgt(llama_ctx_v4, req->slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    common_context_seq_rm(llama_ctx_v4, req->slot, req->spec_ckpt.pos_max + 1, -1);
+                    if(draft_ctx)
+                    {
+                        if(!req->spec_ckpt.data_dft.empty())
+                        {
+                            req->spec_ckpt.load_dft(draft_ctx, req->slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        if(mtp_draft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO)
+                        {
+                            common_context_seq_rm(draft_ctx, req->slot, req->spec_ckpt.pos_max + 1, -1);
+                        }
+                    }
+                    llama_sampler_free(req->sampler);
+                    req->sampler = req->sampler_checkpoint;
+                    req->sampler_checkpoint = nullptr;
+                    req->n_past = req->verify_n_past;
+                    req->has_pending = true;
+                    req->decoded_pending = false;
+                    req->spec_replaying = true;
+                    req->i_batch = -1;
+                    continue;
+                }
+
+                llama_sampler_free(req->sampler_checkpoint);
+                req->sampler_checkpoint = nullptr;
+                common_speculative_accept(draft_spec, req->slot, accepted.size() - 1);
+
+                req->spec_prompt.push_back(req->pending_token);
+                req->spec_prompt.insert(req->spec_prompt.end(), accepted.begin(), accepted.end() - 1);
+                req->n_past = req->verify_n_past + accepted.size();
+                common_context_seq_rm(llama_ctx_v4, req->slot, req->n_past, -1);
+                if(draft_ctx && mtp_draft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO)
+                {
+                    common_context_seq_rm(draft_ctx, req->slot, req->n_past, -1);
+                }
+
+                req->spec_draft.clear();
+                req->spec_replaying = false;
+                bool keep_going = true;
+                for(llama_token token : accepted)
+                {
+                    if(!batch_emit_token_locked(*req, token, eog_tokens))
+                    {
+                        keep_going = false;
+                        break;
+                    }
+                }
+                if(keep_going)
+                {
+                    req->pending_token = accepted.back();
+                    req->has_pending = true;
+                    req->i_batch = -1;
+                    req->decoded_pending = false;
+                }
+                continue;
+            }
+
+            if(req->decoded_pending)
+            {
+                req->spec_prompt.push_back(req->pending_token);
+            }
             llama_token sampled = llama_sampler_sample(req->sampler, llama_ctx_v4, req->i_batch);
-            req->completion_token_count++;
-            bool is_eog = std::find(eog_tokens.begin(), eog_tokens.end(), sampled) != eog_tokens.end();
-            if(is_eog && !req->bypass_eos_token)
+            llama_sampler_accept(req->sampler, sampled);
+            if(!batch_emit_token_locked(*req, sampled, eog_tokens))
             {
-                batch_finish_request_locked(*req, stop_reason::EOS_TOKEN_HIT);
-                continue;
-            }
-            std::string piece = FileFormatTokenizeID(sampled, file_format, req->render_special);
-            req->generated_pieces.push_back(piece);
-            req->output += piece;
-            if(batch_output_hit_stop(*req))
-            {
-                batch_finish_request_locked(*req, stop_reason::CUSTOM_STOPPER);
-                continue;
-            }
-            if(req->max_length > 0 && req->completion_token_count >= req->max_length)
-            {
-                batch_finish_request_locked(*req, stop_reason::OUT_OF_TOKENS);
                 continue;
             }
             req->pending_token = sampled;
             req->has_pending = true;
             req->i_batch = -1;
+            req->decoded_pending = false;
         }
     }
     llama_batch_free(batch);
@@ -4848,18 +5277,26 @@ static void batch_start_worker_locked()
 
 bool gpttype_batch_generate_enabled()
 {
-    return continuous_batching_slots > 1 && file_format == FileFormat::GGUF_GENERIC && llama_ctx_v4 && kcpp_data && !draft_ctx && !guidance_ctx;
+    return continuous_batching_slots > 1 && file_format == FileFormat::GGUF_GENERIC && llama_ctx_v4 &&
+        kcpp_data && (!draft_ctx || batch_mtp_enabled()) && !guidance_ctx;
 }
 
 int gpttype_batch_generate_submit(const generation_inputs inputs)
 {
-    if(!batch_inputs_eligible(inputs))
+    const char * rejection = batch_inputs_rejection(inputs);
+    if(rejection)
     {
+        printf(R"(
+[KCPP_BATCH] {"event":"native_submit_rejected","reason":"%s"})", rejection);
+        fflush(stdout);
         return -1;
     }
     std::lock_guard<std::mutex> lock(batch_mutex);
     if(batch_legacy_active || batch_legacy_waiting > 0)
     {
+        printf(R"(
+[KCPP_BATCH] {"event":"native_submit_rejected","reason":"legacy_active"})");
+        fflush(stdout);
         return -1;
     }
     auto req = std::make_unique<BatchGenerateRequest>();
@@ -4911,6 +5348,13 @@ int gpttype_batch_generate_submit(const generation_inputs inputs)
     batch_waiting.push_back(request_id);
     batch_start_worker_locked();
     batch_cv.notify_all();
+    if(debugmode==1 && !is_quiet)
+    {
+        printf(R"(
+[KCPP_BATCH] {"event":"request_submitted","request_id":%d,"queued":%zu})",
+            request_id, batch_waiting.size());
+        fflush(stdout);
+    }
     return request_id;
 }
 

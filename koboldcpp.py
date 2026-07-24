@@ -2330,6 +2330,8 @@ def generate(genparams, stream_flag=False):
             ret = handle.batch_generate_result(batch_request_id)
         else:
             genparams['_batch_fallback'] = True
+            if genparams.get('_batch_expected', False):
+                utfprint('{"component":"python","event":"batch_fallback","reason":"native_submit_rejected"}', 2)
             ret = handle.generate(inputs)
         outstr = ""
         if ret.status==1:
@@ -2346,36 +2348,43 @@ def generate(genparams, stream_flag=False):
                     outstr = outstr[:sindex]
         return {"text":outstr,"status":ret.status,"stopreason":ret.stopreason,"prompt_tokens":ret.prompt_tokens, "completion_tokens": ret.completion_tokens}
 
-def continuous_batching_python_eligible(genparams, api_format):
+def continuous_batching_python_rejection(genparams, api_format):
     if not args.parallelrequests or args.parallelrequests <= 1 or api_format <= 0:
-        return False
+        return "disabled_or_non_text_api"
     model_path = str(getattr(args, "model_param", "") or "").lower()
     if model_path and not model_path.endswith(".gguf"):
-        utfprint("Batching disabled due to file format",2)
-        return False
-    if not getattr(args, "noshift", False) or getattr(args, "smartcontext", False) or getattr(args, "draftmodel", "") or getattr(args, "usemtp", False) or getattr(args, "enableguidance", False):
-        utfprint("Batching disabled due to loaded settings",2)
-        return False
+        return "file_format"
+    if not getattr(args, "noshift", False):
+        return "context_shift"
+    if getattr(args, "smartcontext", False):
+        return "smart_context"
+    if tryparseint(getattr(args, "smartcache", 0), 0) > 0:
+        return "smartcache"
+    if getattr(args, "draftmodel", ""):
+        return "external_draft_model"
+    if getattr(args, "enableguidance", False):
+        return "guidance"
     if genparams.get("negative_prompt") or genparams.get("images") or genparams.get("audio"):
-        utfprint("Batching disabled due to media",2)
-        return False
+        return "media"
     if genparams.get("grammar") or genparams.get("grammar_retain_state") or genparams.get("banned_tokens") or genparams.get("banned_strings"):
-        utfprint("Batching disabled due to grammar or bans",2)
-        return False
+        return "grammar_or_bans"
     if tryparsefloat(genparams.get("dry_multiplier", 0), 0) or tryparseint(genparams.get("mirostat", 0), 0) or tryparsefloat(genparams.get("xtc_probability", 0), 0) or tryparsefloat(genparams.get("nsigma", 0), 0):
-        utfprint("Batching disabled due to samplers set 1",2)
-        return False
+        return "sampler_set_1"
     if tryparsefloat(genparams.get("smoothing_factor", 0), 0) or tryparsefloat(genparams.get("adaptive_target", -1), -1) > 0 or genparams.get("using_openai_tools", False):
-        utfprint("Batching disabled due to samplers set 2",2)
-        return False
+        return "sampler_set_2"
     if tryparsefloat(genparams.get("top_a", 0), 0) or tryparsefloat(genparams.get("tfs", 1), 1) != 1 or tryparsefloat(genparams.get("dynatemp_range", 0), 0):
-        utfprint("Batching disabled due to samplers set 3",2)
-        return False
+        return "sampler_set_3"
     if genparams.get("sampler_order") and genparams.get("sampler_order") != [6, 0, 1, 3, 4, 2, 5]:
-        utfprint("Batching disabled due to sampler order",2)
-        return False
+        return "sampler_order"
     if genparams.get("reasoning_effort"):
-        utfprint("Batching disabled due to reasoning",2)
+        return "reasoning"
+    return None
+
+def continuous_batching_python_eligible(genparams, api_format):
+    reason = continuous_batching_python_rejection(genparams, api_format)
+    if reason is not None:
+        if reason != "disabled_or_non_text_api":
+            utfprint('{"component":"python","event":"batch_rejected","reason":' + json.dumps(reason) + '}', 2)
         return False
     return True
 
